@@ -1,0 +1,250 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { isAuthorizedRequest } from "./auth.ts";
+import {
+  BrowserRenderError,
+  captureScreenshot,
+  SsrfBlockedError,
+} from "./browser.ts";
+import { buildCacheKeyRequest, CACHE_TTL_SECONDS } from "./cache.ts";
+import { renderStudioHtml } from "./ui.ts";
+import {
+  CONTENT_TYPES,
+  MAX_HEIGHT,
+  MAX_WIDTH,
+  MIN_HEIGHT,
+  MIN_WIDTH,
+  parseScreenshotParams,
+  validateTargetUrl,
+  type ScreenshotOptions,
+} from "./validation.ts";
+
+export interface AppEnv extends Env {
+  SCREENSHOT_API_KEY?: string;
+}
+
+function getDefaultCache(): Cache | null {
+  if (typeof caches === "undefined") return null;
+  const candidate = caches as unknown as { default?: Cache };
+  return candidate.default ?? null;
+}
+
+function textError(message: string, status: number): Response {
+  return new Response(message, {
+    status,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function buildImageResponse(
+  body: BodyInit | null,
+  options: Omit<ScreenshotOptions, "nocache">,
+  cacheStatus: "HIT" | "MISS",
+): Response {
+  return new Response(body, {
+    status: 200,
+    headers: {
+      "Content-Type": CONTENT_TYPES[options.format],
+      "Content-Disposition": `inline; filename="screenshot.${options.format}"`,
+      "Cache-Control": `public, max-age=${CACHE_TTL_SECONDS}`,
+      "X-Cache": cacheStatus,
+      "X-Screenshot-Dimensions": `${options.width}x${options.height}`,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+export async function handleRequest(
+  request: Request,
+  env: AppEnv,
+  ctx: ExecutionContext,
+  opts: { isServiceBinding?: boolean } = {},
+): Promise<Response> {
+  const url = new URL(request.url);
+
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return textError("Method not allowed", 405);
+  }
+
+  if (url.pathname === "/health") {
+    return Response.json(
+      {
+        ok: true,
+        service: "screenshot",
+        timestamp: new Date().toISOString(),
+      },
+      {
+        headers: {
+          "Cache-Control": "no-store",
+        },
+      },
+    );
+  }
+
+  if (url.pathname !== "/") {
+    return textError("Not found", 404);
+  }
+
+  // Interactive Screenshot Studio UI when visited without ?url=
+  if (!url.searchParams.has("url")) {
+    const html = renderStudioHtml({
+      origin: url.origin,
+      requiresApiKey: Boolean(env.SCREENSHOT_API_KEY),
+    });
+    return new Response(request.method === "HEAD" ? null : html, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+      },
+    });
+  }
+
+  const authorized = await isAuthorizedRequest(
+    request,
+    env.SCREENSHOT_API_KEY,
+    Boolean(opts.isServiceBinding),
+  );
+  if (!authorized) {
+    return textError("Unauthorized: missing or invalid API key", 401);
+  }
+
+  const parsed = parseScreenshotParams(url.searchParams);
+  if (!parsed.ok) {
+    return textError(parsed.error, parsed.status);
+  }
+
+  const options = parsed.value;
+  const { nocache, ...renderOptions } = options;
+  const cache = getDefaultCache();
+  const cacheKey = buildCacheKeyRequest(request.url, renderOptions);
+
+  if (cache && !nocache) {
+    const cached = await cache.match(cacheKey);
+    if (cached) {
+      console.log(
+        JSON.stringify({
+          message: "screenshot cache hit",
+          targetUrl: renderOptions.targetUrl,
+          format: renderOptions.format,
+          width: renderOptions.width,
+          height: renderOptions.height,
+        }),
+      );
+      const hitResponse = buildImageResponse(
+        request.method === "HEAD" ? null : cached.body,
+        renderOptions,
+        "HIT",
+      );
+      return hitResponse;
+    }
+  }
+
+  try {
+    const startMs = Date.now();
+    const bytes = await captureScreenshot(env.BROWSER, renderOptions);
+    const durationMs = Date.now() - startMs;
+
+    console.log(
+      JSON.stringify({
+        message: "screenshot captured",
+        targetUrl: renderOptions.targetUrl,
+        format: renderOptions.format,
+        width: renderOptions.width,
+        height: renderOptions.height,
+        fullPage: renderOptions.fullPage,
+        theme: renderOptions.theme,
+        bytes: bytes.byteLength,
+        durationMs,
+      }),
+    );
+
+    const response = buildImageResponse(
+      request.method === "HEAD" ? null : bytes,
+      renderOptions,
+      "MISS",
+    );
+
+    if (cache && request.method === "GET" && typeof ctx?.waitUntil === "function") {
+      const responseToCache = buildImageResponse(bytes, renderOptions, "MISS");
+      ctx.waitUntil(
+        cache.put(cacheKey, responseToCache).catch((err) => {
+          console.error(
+            JSON.stringify({
+              message: "cache put failed",
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+        }),
+      );
+    }
+
+    return response;
+  } catch (error) {
+    if (error instanceof SsrfBlockedError) {
+      return textError(error.message, 403);
+    }
+    if (error instanceof BrowserRenderError) {
+      console.error(
+        JSON.stringify({
+          message: "screenshot render error",
+          status: error.status,
+          error: error.message,
+          targetUrl: renderOptions.targetUrl,
+        }),
+      );
+      return textError(error.message, error.status);
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(
+      JSON.stringify({
+        message: "unexpected screenshot error",
+        error: message,
+        targetUrl: renderOptions.targetUrl,
+      }),
+    );
+    return textError(`Error taking screenshot: ${message}`, 500);
+  }
+}
+
+/**
+ * Named WorkerEntrypoint for zero-cost same-account Service Bindings (e.g. from veo-feed).
+ * Calls via this entrypoint bypass public API key checks while preserving SSRF & parameter checks.
+ */
+export class ScreenshotService extends WorkerEntrypoint<AppEnv> {
+  async fetch(request: Request): Promise<Response> {
+    return handleRequest(request, this.env, this.ctx, {
+      isServiceBinding: true,
+    });
+  }
+
+  async capture(
+    options: Omit<ScreenshotOptions, "nocache"> & { nocache?: boolean },
+  ): Promise<Uint8Array> {
+    const urlCheck = validateTargetUrl(options.targetUrl);
+    if (!urlCheck.ok) {
+      throw new SsrfBlockedError(urlCheck.error);
+    }
+    return captureScreenshot(this.env.BROWSER, {
+      ...options,
+      targetUrl: urlCheck.value,
+      width: Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(options.width))),
+      height: Math.min(MAX_HEIGHT, Math.max(MIN_HEIGHT, Math.round(options.height))),
+    });
+  }
+}
+
+export default {
+  async fetch(
+    request: Request,
+    env: AppEnv,
+    ctx: ExecutionContext,
+  ): Promise<Response> {
+    return handleRequest(request, env, ctx);
+  },
+} satisfies ExportedHandler<AppEnv>;
