@@ -27,7 +27,7 @@ export class BrowserRenderError extends Error {
 export async function captureScreenshot(
   browserBinding: BrowserWorker,
   options: Omit<ScreenshotOptions, "nocache">,
-): Promise<Uint8Array> {
+): Promise<Uint8Array<ArrayBuffer>> {
   if (!browserBinding) {
     throw new BrowserRenderError("BROWSER binding is not configured", 500);
   }
