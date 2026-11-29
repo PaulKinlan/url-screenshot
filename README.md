@@ -8,8 +8,9 @@ A fast, SSRF-hardened webpage screenshot API, RPC service, and interactive studi
 
 - **Native Cloudflare Browser Rendering:** Runs headless Chromium directly inside Cloudflare's network via `@cloudflare/puppeteer` and the `BROWSER` binding with zero third-party browser proxies.
 - **Flexible Viewport & Output Controls:** Supports custom `width` (`320–1920`), `height` (`200–1200`), `fullPage` (alias `fullscreen`), output `format` (`png`, `jpeg`, `webp`), `prefers-color-scheme` emulation (`theme=light|dark`), and navigation wait conditions (`waitUntil=networkidle2|load`).
-- **Strict SSRF Protection:** Validates schemes (`http:`/`https:` only), blocks embedded credentials, rejects `localhost`, `.local`/`.internal`/`.arpa`, single-label hosts, private/loopback/link-local/CGNAT/metadata IPv4 & IPv6 ranges (including IPv4-mapped and NAT64 prefixes), and intercepts Puppeteer subrequests and redirects.
-- **1-Hour Edge Caching:** Uses Cloudflare `caches.default` (`3600s` TTL) keyed by normalized capture options, returning `X-Cache: HIT | MISS`, `X-Screenshot-Dimensions`, and `Cache-Control` headers (plus `HEAD` support and `nocache=1` bypass).
+- **Strict SSRF Protection:** Validates schemes (`http:`/`https:` only), blocks embedded credentials, rejects `localhost`, `ip6-localhost`, `ip6-loopback`, `.local`/`.internal`/`.arpa`/`.corp`/`.lan`/`.home`, single-label hosts, private/loopback/link-local/CGNAT/metadata IPv4 & IPv6 ranges (including IPv4-mapped, IPv4-compatible, NAT64, zone IDs, and octal/hex/shorthand IPv4 literals), and intercepts Puppeteer subrequests and redirects.
+- **Edge Caching with SWR, ETag & Request Coalescing:** Uses Cloudflare `caches.default` (`max-age=3600, stale-while-revalidate=86400`), deterministic SHA-256 `ETag` (`If-None-Match` -> `304 Not Modified`), per-isolate in-flight request coalescing for concurrent identical requests, `X-Cache: HIT | STALE | MISS`, `X-Screenshot-Dimensions`, `HEAD` support, and `nocache=1` bypass.
+- **Machine-Readable Docs (`GET /llms.txt`):** Exposes `/llms.txt` documenting endpoints, query parameters, authentication, caching/ETag behavior, and SSRF policy.
 - **Interactive Screenshot Studio (`GET /`):** Serves an accessible interactive studio UI when visited without `?url=`, complete with preset viewports, dark/light theme toggles, and live preview.
 - **Optional API Key & Named RPC Service Binding:** Supports public demo mode or constant-time `SCREENSHOT_API_KEY` gating (`X-API-Key` / `Authorization: Bearer`), while exporting a named `ScreenshotService` `WorkerEntrypoint` for direct `.fetch()` and `.capture()` calls from same-account Workers.
 
@@ -32,7 +33,8 @@ A lightweight, zero-framework TypeScript Worker (`src/index.ts`) exporting both 
 │   ├── browser.ts        # @cloudflare/puppeteer capture logic & request interception
 │   ├── validation.ts     # Query parser & comprehensive IPv4/IPv6/hostname SSRF validator
 │   ├── auth.ts           # Constant-time SHA-256 SCREENSHOT_API_KEY verification
-│   ├── cache.ts          # Normalized Cloudflare Cache API key builder
+│   ├── cache.ts          # Normalized Cache API key builder, ETag, If-None-Match & SWR helpers
+│   ├── llms.ts           # Machine-readable GET /llms.txt documentation generator
 │   └── ui.ts             # Server-rendered interactive Screenshot Studio UI
 └── tests/                # Vitest unit & route tests
 ```
@@ -46,6 +48,7 @@ A lightweight, zero-framework TypeScript Worker (`src/index.ts`) exporting both 
 | `GET` / `HEAD` | `/` | Serves the interactive Screenshot Studio UI (when `?url=` is omitted) |
 | `GET` / `HEAD` | `/?url=<encoded-url>` | Captures and returns the screenshot image (`image/png`, `image/jpeg`, or `image/webp`) |
 | `GET` / `HEAD` | `/health` | Health check JSON (`{ ok: true, service: "screenshot", timestamp }`) |
+| `GET` / `HEAD` | `/llms.txt` | Machine-readable API, parameter, auth, and caching documentation |
 
 ### Query Parameters (`GET /?url=...`)
 
