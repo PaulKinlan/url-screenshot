@@ -45,6 +45,7 @@ export async function captureScreenshot(
   }
 
   let blockedRedirectError: SsrfBlockedError | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | undefined;
 
   try {
     const page = await browser.newPage();
@@ -64,12 +65,13 @@ export async function captureScreenshot(
     await page.setRequestInterception(true);
     page.on("request", (req) => {
       const reqUrl = req.url();
-      if (reqUrl === "about:blank") {
+      const lowerUrl = reqUrl.toLowerCase();
+      if (lowerUrl === "about:blank") {
         void req.continue();
         return;
       }
 
-      if (reqUrl.startsWith("http://") || reqUrl.startsWith("https://")) {
+      if (lowerUrl.startsWith("http://") || lowerUrl.startsWith("https://")) {
         const check = validateTargetUrl(reqUrl);
         if (!check.ok) {
           if (req.isNavigationRequest()) {
@@ -90,7 +92,12 @@ export async function captureScreenshot(
         return;
       }
 
-      void req.continue();
+      if (lowerUrl.startsWith("data:") || lowerUrl.startsWith("blob:")) {
+        void req.continue();
+        return;
+      }
+
+      void req.abort("accessdenied");
     });
 
     const capturePromise = (async () => {
@@ -119,7 +126,7 @@ export async function captureScreenshot(
     })();
 
     const timeoutPromise = new Promise<never>((_, reject) => {
-      setTimeout(() => {
+      timeoutId = setTimeout(() => {
         reject(new BrowserRenderError("Screenshot capture timed out", 504));
       }, CAPTURE_TIMEOUT_MS);
     });
@@ -135,6 +142,9 @@ export async function captureScreenshot(
     const msg = error instanceof Error ? error.message : String(error);
     throw new BrowserRenderError(`Screenshot failed: ${msg}`, 502);
   } finally {
+    if (timeoutId !== undefined) {
+      clearTimeout(timeoutId);
+    }
     await browser.close().catch((closeErr) => {
       console.error(
         JSON.stringify({

@@ -35,9 +35,12 @@ export const CONTENT_TYPES: Record<ImageFormat, string> = {
 
 const BLOCKED_EXACT_HOSTNAMES = new Set([
   "localhost",
+  "ip6-localhost",
+  "ip6-loopback",
   "local",
   "internal",
   "localdomain",
+  "home.arpa",
   "metadata",
   "metadata.goog",
   "metadata.google.internal",
@@ -51,32 +54,59 @@ const BLOCKED_SUFFIXES = [
   ".localdomain",
   ".home.arpa",
   ".arpa",
+  ".corp",
+  ".lan",
+  ".home",
+  ".metadata.goog",
+  ".metadata.google.internal",
 ];
 
-function parseIpv4ToOctets(ip: string): [number, number, number, number] | null {
-  // Dotted-quad decimal
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
-    const parts = ip.split(".").map(Number);
-    if (parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
-      return [parts[0], parts[1], parts[2], parts[3]];
-    }
-    return null;
+function parseIpv4Part(part: string): number | null {
+  if (/^0x[0-9a-f]+$/i.test(part)) {
+    const n = Number.parseInt(part, 16);
+    return Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff ? n : null;
   }
-
-  // Single 32-bit integer or hex IPv4 literal
-  if (/^(0x[0-9a-f]+|\d+)$/i.test(ip)) {
-    const num = Number(ip);
-    if (Number.isInteger(num) && num >= 0 && num <= 0xffffffff) {
-      return [
-        (num >>> 24) & 0xff,
-        (num >>> 16) & 0xff,
-        (num >>> 8) & 0xff,
-        num & 0xff,
-      ];
-    }
+  if (/^0[0-7]+$/.test(part)) {
+    const n = Number.parseInt(part, 8);
+    return Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff ? n : null;
   }
-
+  if (/^(?:0|[1-9]\d*)$/.test(part)) {
+    const n = Number(part);
+    return Number.isSafeInteger(n) && n >= 0 && n <= 0xffffffff ? n : null;
+  }
   return null;
+}
+
+function parseIpv4ToOctets(ip: string): [number, number, number, number] | null {
+  if (!ip) return null;
+  const parts = ip.split(".");
+  if (parts.length < 1 || parts.length > 4) return null;
+
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!part) return null;
+    const n = parseIpv4Part(part);
+    if (n === null) return null;
+    nums.push(n);
+  }
+
+  if (nums.length === 1) {
+    const [a] = nums;
+    return [(a >>> 24) & 0xff, (a >>> 16) & 0xff, (a >>> 8) & 0xff, a & 0xff];
+  }
+  if (nums.length === 2) {
+    const [a, b] = nums;
+    if (a > 0xff || b > 0xffffff) return null;
+    return [a, (b >>> 16) & 0xff, (b >>> 8) & 0xff, b & 0xff];
+  }
+  if (nums.length === 3) {
+    const [a, b, c] = nums;
+    if (a > 0xff || b > 0xff || c > 0xffff) return null;
+    return [a, b, (c >>> 8) & 0xff, c & 0xff];
+  }
+  const [a, b, c, d] = nums;
+  if (a > 0xff || b > 0xff || c > 0xff || d > 0xff) return null;
+  return [a, b, c, d];
 }
 
 export function isBlockedIpv4(ip: string): boolean {
@@ -114,11 +144,12 @@ export function isBlockedIpv4(ip: string): boolean {
 }
 
 function parseIpv6Groups(rawIp: string): number[] | null {
-  const withoutZone = rawIp.split("%")[0].toLowerCase();
-  if (!withoutZone.includes(":")) return null;
+  if (rawIp.includes("%")) return null;
+  const normalized = rawIp.toLowerCase();
+  if (!normalized.includes(":")) return null;
 
   // Handle embedded trailing IPv4 (e.g. ::ffff:127.0.0.1)
-  let ip = withoutZone;
+  let ip = normalized;
   const lastColon = ip.lastIndexOf(":");
   const tail = ip.slice(lastColon + 1);
   if (tail.includes(".")) {
@@ -160,6 +191,9 @@ function parseIpv6Groups(rawIp: string): number[] | null {
 }
 
 export function isBlockedIpv6(rawIp: string): boolean {
+  // Always reject zone IDs (e.g. fe80::1%eth0)
+  if (rawIp.includes("%")) return true;
+
   const groups = parseIpv6Groups(rawIp);
   if (!groups) return false;
 
@@ -188,8 +222,19 @@ export function isBlockedIpv6(rawIp: string): boolean {
     }
   }
 
+  // 6to4 (2002::/16) carrying embedded IPv4
+  if (groups[0] === 0x2002) {
+    const embeddedIpv4 = `${groups[1] >>> 8}.${groups[1] & 0xff}.${groups[2] >>> 8}.${groups[2] & 0xff}`;
+    if (isBlockedIpv4(embeddedIpv4)) return true;
+  }
+
   // Discard prefix 100::/64
   if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) {
+    return true;
+  }
+
+  // Benchmarking (2001:2::/48) & Documentation (2001:db8::/32)
+  if (groups[0] === 0x2001 && ((groups[1] === 0x0002 && groups[2] === 0) || groups[1] === 0x0db8)) {
     return true;
   }
 
@@ -216,6 +261,7 @@ export function isBlockedHostname(rawHostname: string): boolean {
     .toLowerCase();
 
   if (!host) return true;
+  if (host.includes("%")) return true;
 
   if (BLOCKED_EXACT_HOSTNAMES.has(host)) return true;
   if (BLOCKED_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;

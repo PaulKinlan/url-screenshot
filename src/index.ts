@@ -1,3 +1,4 @@
+import { type BrowserWorker } from "@cloudflare/puppeteer";
 import { WorkerEntrypoint } from "cloudflare:workers";
 import { isAuthorizedRequest } from "./auth.ts";
 import {
@@ -5,7 +6,15 @@ import {
   captureScreenshot,
   SsrfBlockedError,
 } from "./browser.ts";
-import { buildCacheKeyRequest, CACHE_TTL_SECONDS } from "./cache.ts";
+import {
+  buildCacheKeyRequest,
+  CACHE_CONTROL_HEADER,
+  CACHE_STORAGE_CONTROL_HEADER,
+  computeEtag,
+  getCacheEntryFreshness,
+  matchesIfNoneMatch,
+} from "./cache.ts";
+import { renderLlmsTxt } from "./llms.ts";
 import { renderStudioHtml } from "./ui.ts";
 import {
   CONTENT_TYPES,
@@ -21,6 +30,20 @@ import {
 export interface AppEnv extends Env {
   SCREENSHOT_API_KEY?: string;
 }
+
+type CacheStatus = "HIT" | "STALE" | "MISS";
+
+interface CapturedScreenshot {
+  bytes: Uint8Array<ArrayBuffer>;
+  etag: string;
+}
+
+interface InFlightCapture {
+  promise: Promise<CapturedScreenshot>;
+  cacheWritten: boolean;
+}
+
+const inFlightCaptures = new Map<string, InFlightCapture>();
 
 function getDefaultCache(): Cache | null {
   if (typeof caches === "undefined") return null;
@@ -42,19 +65,136 @@ function textError(message: string, status: number): Response {
 function buildImageResponse(
   body: BodyInit | null,
   options: Omit<ScreenshotOptions, "nocache">,
-  cacheStatus: "HIT" | "MISS",
+  cacheStatus: CacheStatus,
+  etag: string,
 ): Response {
   return new Response(body, {
     status: 200,
     headers: {
       "Content-Type": CONTENT_TYPES[options.format],
       "Content-Disposition": `inline; filename="screenshot.${options.format}"`,
-      "Cache-Control": `public, max-age=${CACHE_TTL_SECONDS}`,
+      "Cache-Control": CACHE_CONTROL_HEADER,
+      ETag: etag,
       "X-Cache": cacheStatus,
       "X-Screenshot-Dimensions": `${options.width}x${options.height}`,
       "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+function buildNotModifiedResponse(
+  options: Omit<ScreenshotOptions, "nocache">,
+  etag: string,
+  cacheStatus: CacheStatus,
+): Response {
+  return new Response(null, {
+    status: 304,
+    headers: {
+      "Cache-Control": CACHE_CONTROL_HEADER,
+      ETag: etag,
+      "X-Cache": cacheStatus,
+      "X-Screenshot-Dimensions": `${options.width}x${options.height}`,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function buildCacheStorageResponse(
+  bytes: Uint8Array<ArrayBuffer>,
+  options: Omit<ScreenshotOptions, "nocache">,
+  etag: string,
+  cachedAtMs: number,
+): Response {
+  return new Response(bytes, {
+    status: 200,
+    headers: {
+      "Content-Type": CONTENT_TYPES[options.format],
+      "Content-Disposition": `inline; filename="screenshot.${options.format}"`,
+      "Cache-Control": CACHE_STORAGE_CONTROL_HEADER,
+      ETag: etag,
+      "X-Cached-At": String(cachedAtMs),
+      Date: new Date(cachedAtMs).toUTCString(),
+      "X-Screenshot-Dimensions": `${options.width}x${options.height}`,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+async function captureAndHash(
+  browserBinding: BrowserWorker,
+  renderOptions: Omit<ScreenshotOptions, "nocache">,
+): Promise<CapturedScreenshot> {
+  const startMs = Date.now();
+  const bytes = await captureScreenshot(browserBinding, renderOptions);
+  const etag = await computeEtag(bytes);
+  const durationMs = Date.now() - startMs;
+
+  console.log(
+    JSON.stringify({
+      message: "screenshot captured",
+      targetUrl: renderOptions.targetUrl,
+      format: renderOptions.format,
+      width: renderOptions.width,
+      height: renderOptions.height,
+      fullPage: renderOptions.fullPage,
+      theme: renderOptions.theme,
+      bytes: bytes.byteLength,
+      durationMs,
+    }),
+  );
+
+  return { bytes, etag };
+}
+
+function startCoalescedCapture(
+  key: string,
+  browserBinding: BrowserWorker,
+  renderOptions: Omit<ScreenshotOptions, "nocache">,
+): InFlightCapture {
+  const existing = inFlightCaptures.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const promise = captureAndHash(browserBinding, renderOptions);
+  const entry: InFlightCapture = { promise, cacheWritten: false };
+  inFlightCaptures.set(key, entry);
+
+  // Clean up on settle without creating an unhandled rejection branch
+  const cleanup = () => {
+    if (inFlightCaptures.get(key) === entry) {
+      inFlightCaptures.delete(key);
+    }
+  };
+  promise.then(cleanup, cleanup);
+
+  return entry;
+}
+
+function scheduleCachePut(
+  cache: Cache | null,
+  cacheKey: Request,
+  ctx: ExecutionContext,
+  captured: CapturedScreenshot,
+  renderOptions: Omit<ScreenshotOptions, "nocache">,
+): void {
+  if (!cache || typeof ctx?.waitUntil !== "function") return;
+  const responseToCache = buildCacheStorageResponse(
+    captured.bytes.slice(),
+    renderOptions,
+    captured.etag,
+    Date.now(),
+  );
+  ctx.waitUntil(
+    cache.put(cacheKey, responseToCache).catch((err) => {
+      console.error(
+        JSON.stringify({
+          message: "cache put failed",
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    }),
+  );
 }
 
 export async function handleRequest(
@@ -82,6 +222,18 @@ export async function handleRequest(
         },
       },
     );
+  }
+
+  if (url.pathname === "/llms.txt") {
+    const body = renderLlmsTxt(url.origin);
+    return new Response(request.method === "HEAD" ? null : body, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+        "X-Content-Type-Options": "nosniff",
+      },
+    });
   }
 
   if (url.pathname !== "/") {
@@ -123,68 +275,126 @@ export async function handleRequest(
   const { nocache, ...renderOptions } = options;
   const cache = getDefaultCache();
   const cacheKey = buildCacheKeyRequest(request.url, renderOptions);
+  const ifNoneMatch = request.headers.get("If-None-Match");
 
   if (cache && !nocache) {
     const cached = await cache.match(cacheKey);
     if (cached) {
-      console.log(
-        JSON.stringify({
-          message: "screenshot cache hit",
-          targetUrl: renderOptions.targetUrl,
-          format: renderOptions.format,
-          width: renderOptions.width,
-          height: renderOptions.height,
-        }),
-      );
-      const hitResponse = buildImageResponse(
-        request.method === "HEAD" ? null : cached.body,
-        renderOptions,
-        "HIT",
-      );
-      return hitResponse;
+      const freshness = getCacheEntryFreshness(cached);
+      if (freshness !== "expired") {
+        const cacheStatus: CacheStatus =
+          freshness === "stale" ? "STALE" : "HIT";
+
+        console.log(
+          JSON.stringify({
+            message:
+              freshness === "stale"
+                ? "screenshot cache stale hit"
+                : "screenshot cache hit",
+            targetUrl: renderOptions.targetUrl,
+            format: renderOptions.format,
+            width: renderOptions.width,
+            height: renderOptions.height,
+          }),
+        );
+
+        if (freshness === "stale" && typeof ctx?.waitUntil === "function") {
+          const entry = startCoalescedCapture(
+            cacheKey.url,
+            env.BROWSER,
+            renderOptions,
+          );
+          if (!entry.cacheWritten) {
+            entry.cacheWritten = true;
+            ctx.waitUntil(
+              entry.promise
+                .then((captured) => {
+                  const responseToCache = buildCacheStorageResponse(
+                    captured.bytes.slice(),
+                    renderOptions,
+                    captured.etag,
+                    Date.now(),
+                  );
+                  return cache.put(cacheKey, responseToCache);
+                })
+                .catch((err) => {
+                  console.error(
+                    JSON.stringify({
+                      message: "swr revalidation failed",
+                      targetUrl: renderOptions.targetUrl,
+                      error: err instanceof Error ? err.message : String(err),
+                    }),
+                  );
+                }),
+            );
+          }
+        }
+
+        let etag = cached.headers.get("ETag");
+        if (etag) {
+          if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+            void cached.body?.cancel();
+            return buildNotModifiedResponse(renderOptions, etag, cacheStatus);
+          }
+          if (request.method === "HEAD") {
+            void cached.body?.cancel();
+            return buildImageResponse(null, renderOptions, cacheStatus, etag);
+          }
+          return buildImageResponse(
+            cached.body,
+            renderOptions,
+            cacheStatus,
+            etag,
+          );
+        }
+
+        const cachedBytes = new Uint8Array(await cached.arrayBuffer());
+        etag = await computeEtag(cachedBytes);
+        if (matchesIfNoneMatch(ifNoneMatch, etag)) {
+          return buildNotModifiedResponse(renderOptions, etag, cacheStatus);
+        }
+        return buildImageResponse(
+          request.method === "HEAD" ? null : cachedBytes,
+          renderOptions,
+          cacheStatus,
+          etag,
+        );
+      }
+
+      void cached.body?.cancel();
     }
   }
 
   try {
-    const startMs = Date.now();
-    const bytes = await captureScreenshot(env.BROWSER, renderOptions);
-    const durationMs = Date.now() - startMs;
-
-    console.log(
-      JSON.stringify({
-        message: "screenshot captured",
-        targetUrl: renderOptions.targetUrl,
-        format: renderOptions.format,
-        width: renderOptions.width,
-        height: renderOptions.height,
-        fullPage: renderOptions.fullPage,
-        theme: renderOptions.theme,
-        bytes: bytes.byteLength,
-        durationMs,
-      }),
-    );
-
-    const response = buildImageResponse(
-      request.method === "HEAD" ? null : bytes,
-      renderOptions,
-      "MISS",
-    );
-
-    if (cache && request.method === "GET" && typeof ctx?.waitUntil === "function") {
-      const responseToCache = buildImageResponse(bytes, renderOptions, "MISS");
-      ctx.waitUntil(
-        cache.put(cacheKey, responseToCache).catch((err) => {
-          console.error(
-            JSON.stringify({
-              message: "cache put failed",
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-        }),
+    let captured: CapturedScreenshot;
+    if (nocache) {
+      captured = await captureAndHash(env.BROWSER, renderOptions);
+      if (request.method === "GET") {
+        scheduleCachePut(cache, cacheKey, ctx, captured, renderOptions);
+      }
+    } else {
+      const entry = startCoalescedCapture(
+        cacheKey.url,
+        env.BROWSER,
+        renderOptions,
       );
+      captured = await entry.promise;
+      if (request.method === "GET" && !entry.cacheWritten) {
+        entry.cacheWritten = true;
+        scheduleCachePut(cache, cacheKey, ctx, captured, renderOptions);
+      }
     }
 
-    return response;
+    if (matchesIfNoneMatch(ifNoneMatch, captured.etag)) {
+      return buildNotModifiedResponse(renderOptions, captured.etag, "MISS");
+    }
+
+    return buildImageResponse(
+      request.method === "HEAD" ? null : captured.bytes.slice(),
+      renderOptions,
+      "MISS",
+      captured.etag,
+    );
   } catch (error) {
     if (error instanceof SsrfBlockedError) {
       return textError(error.message, 403);
