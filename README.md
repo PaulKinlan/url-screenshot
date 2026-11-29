@@ -1,63 +1,88 @@
-# Screenshot Service (Cloudflare Workers)
+# URL Screenshot Service (`url-screenshot`)
 
-Modernized migration of `paulkinlan/screenshot` from Val Town + Browserless.io to **Cloudflare Workers + native Cloudflare Browser Rendering** (`@cloudflare/puppeteer` + `BROWSER` binding).
+A fast, SSRF-hardened webpage screenshot API, RPC service, and interactive studio built on **Cloudflare Workers** and native **Cloudflare Browser Rendering** (`@cloudflare/puppeteer`). Capture PNG, JPEG, or WebP screenshots of any public URL at custom viewport dimensions, color schemes, and full-page scroll heights — over public HTTP or zero-latency Worker Service Bindings.
 
-- **Staging URL:** `https://screenshot.kinlan-test.workers.dev`
-- **Health Check:** `GET /health`
-- **Studio UI:** `GET /` (without `?url=`)
+**Live:** [https://screenshot.kinlan-test.workers.dev](https://screenshot.kinlan-test.workers.dev)
 
-## What Changed from Val Town
+## Features
 
-- Replaced external Browserless.io WebSocket (`wss://production-sfo.browserless.io` + `browserless` secret) with native Cloudflare Browser Rendering (`env.BROWSER` via `@cloudflare/puppeteer`).
-- Preserved backward-compatible `GET /?url=<target>` returning `image/png` (`1280×720`) so callers like `veo-feed` work without changes.
-- Added viewport & render controls (`width`, `height`, `fullPage`, `format`, `theme`, `waitUntil`, `nocache`).
-- Added strict SSRF protection (scheme allowlist, private/loopback/link-local/CGNAT/metadata IPv4 & IPv6 blocking, `.local`/`.internal` hostname blocking, and Puppeteer request interception on redirects).
-- Added 1-hour edge caching via Cloudflare Cache API (`caches.default`) with `X-Cache: HIT|MISS` and `Cache-Control` headers.
-- Added an accessible interactive **Screenshot Studio** UI at `GET /` when no `url` query parameter is passed.
-- Added optional `SCREENSHOT_API_KEY` protection (`X-API-Key` or `Authorization: Bearer`) and a named `ScreenshotService` `WorkerEntrypoint` for zero-cost same-account Service Bindings.
+- **Native Cloudflare Browser Rendering:** Runs headless Chromium directly inside Cloudflare's network via `@cloudflare/puppeteer` and the `BROWSER` binding with zero third-party browser proxies.
+- **Flexible Viewport & Output Controls:** Supports custom `width` (`320–1920`), `height` (`200–1200`), `fullPage` (alias `fullscreen`), output `format` (`png`, `jpeg`, `webp`), `prefers-color-scheme` emulation (`theme=light|dark`), and navigation wait conditions (`waitUntil=networkidle2|load`).
+- **Strict SSRF Protection:** Validates schemes (`http:`/`https:` only), blocks embedded credentials, rejects `localhost`, `.local`/`.internal`/`.arpa`, single-label hosts, private/loopback/link-local/CGNAT/metadata IPv4 & IPv6 ranges (including IPv4-mapped and NAT64 prefixes), and intercepts Puppeteer subrequests and redirects.
+- **1-Hour Edge Caching:** Uses Cloudflare `caches.default` (`3600s` TTL) keyed by normalized capture options, returning `X-Cache: HIT | MISS`, `X-Screenshot-Dimensions`, and `Cache-Control` headers (plus `HEAD` support and `nocache=1` bypass).
+- **Interactive Screenshot Studio (`GET /`):** Serves an accessible interactive studio UI when visited without `?url=`, complete with preset viewports, dark/light theme toggles, and live preview.
+- **Optional API Key & Named RPC Service Binding:** Supports public demo mode or constant-time `SCREENSHOT_API_KEY` gating (`X-API-Key` / `Authorization: Bearer`), while exporting a named `ScreenshotService` `WorkerEntrypoint` for direct `.fetch()` and `.capture()` calls from same-account Workers.
 
-## API Usage
+## Architecture & Cloudflare Bindings
 
-### Capture a Screenshot
+A lightweight, zero-framework TypeScript Worker (`src/index.ts`) exporting both the default `fetch` handler and the `ScreenshotService` `WorkerEntrypoint`.
 
-```bash
-# Default 1280x720 PNG
-curl "https://screenshot.kinlan-test.workers.dev/?url=https%3A%2F%2Fexample.com" -o screenshot.png
+| Resource | Binding | Configuration | Purpose |
+| --- | --- | --- | --- |
+| **Browser Rendering** | `BROWSER` | `browser.binding` | Headless Chromium sessions via `@cloudflare/puppeteer` |
+| **Cache API** | `caches.default` | 3600s TTL | Caches rendered screenshots at the edge |
+| **Worker Entrypoint** | `ScreenshotService` | Exported class | Same-account Service Binding supporting `.fetch()` and direct `.capture()` RPC |
+| **Observability** | — | `observability.logs` | Structured JSON capture timing, cache-hit, and error logs |
 
-# Mobile WebP in dark mode, full page
-curl "https://screenshot.kinlan-test.workers.dev/?url=https%3A%2F%2Fexample.com&width=390&height=844&format=webp&theme=dark&fullPage=true" -o mobile.webp
+### Project Structure
+
+```text
+├── src/
+│   ├── index.ts          # Default fetch handler + ScreenshotService WorkerEntrypoint
+│   ├── browser.ts        # @cloudflare/puppeteer capture logic & request interception
+│   ├── validation.ts     # Query parser & comprehensive IPv4/IPv6/hostname SSRF validator
+│   ├── auth.ts           # Constant-time SHA-256 SCREENSHOT_API_KEY verification
+│   ├── cache.ts          # Normalized Cloudflare Cache API key builder
+│   └── ui.ts             # Server-rendered interactive Screenshot Studio UI
+└── tests/                # Vitest unit & route tests
 ```
 
-### Query Parameters
+## API Reference
+
+### Endpoints
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| `GET` / `HEAD` | `/` | Serves the interactive Screenshot Studio UI (when `?url=` is omitted) |
+| `GET` / `HEAD` | `/?url=<encoded-url>` | Captures and returns the screenshot image (`image/png`, `image/jpeg`, or `image/webp`) |
+| `GET` / `HEAD` | `/health` | Health check JSON (`{ ok: true, service: "screenshot", timestamp }`) |
+
+### Query Parameters (`GET /?url=...`)
 
 | Parameter | Default | Description |
-|---|---|---|
-| `url` | *(required for capture)* | Public `http:` or `https:` URL to capture (max 2048 chars). |
-| `width` | `1280` | Viewport width in pixels (clamped `320..1920`). |
-| `height` | `720` | Viewport height in pixels (clamped `200..1200`). |
-| `fullPage` | `false` | Capture full scrollable page (`true` \| `false`). |
-| `format` | `png` | Output image format (`png` \| `jpeg` \| `webp`). |
-| `theme` | *(browser default)* | Emulate `prefers-color-scheme` (`light` \| `dark`). |
-| `waitUntil` | `networkidle2` | Navigation wait condition (`networkidle2` \| `load`). |
-| `nocache` | `0` | Bypass Cache API read when set to `1` or `true`. |
+| --- | --- | --- |
+| `url` | *(required for capture)* | Public `http:` or `https:` URL to capture (max 2048 chars) |
+| `width` | `1280` | Viewport width in pixels (clamped `320..1920`) |
+| `height` | `720` | Viewport height in pixels (clamped `200..1200`) |
+| `fullPage` | `false` | Capture full scrollable page (`true` \| `false` \| `1` \| `0`; alias `fullscreen`) |
+| `format` | `png` | Output image format (`png` \| `jpeg` \| `webp`) |
+| `theme` | *(browser default)* | Emulate `prefers-color-scheme` (`light` \| `dark`) |
+| `waitUntil` | `networkidle2` | Puppeteer navigation condition (`networkidle2` \| `load`) |
+| `nocache` | `0` | Bypass Cache API read when set to `1` or `true` |
 
-### Optional API Key
-
-Public demo mode works without an API key. To gate public capture requests, set a Wrangler secret:
+### Examples
 
 ```bash
-npx wrangler secret put SCREENSHOT_API_KEY
+# Health check
+curl https://screenshot.kinlan-test.workers.dev/health
+
+# Default 1280x720 PNG capture
+curl "https://screenshot.kinlan-test.workers.dev/?url=https%3A%2F%2Fexample.com" -o screenshot.png
+
+# Mobile dark-mode full-page WebP capture
+curl "https://screenshot.kinlan-test.workers.dev/?url=https%3A%2F%2Fexample.com&width=390&height=844&format=webp&theme=dark&fullPage=true" -o mobile.webp
+
+# Authenticated capture (when SCREENSHOT_API_KEY is configured)
+curl -H "X-API-Key: $SCREENSHOT_API_KEY" \
+  "https://screenshot.kinlan-test.workers.dev/?url=https%3A%2F%2Fexample.com" -o screenshot.png
 ```
 
-Send requests with either `X-API-Key: <key>` or `Authorization: Bearer <key>`.
+### Calling via Cloudflare Service Binding
 
-## Service Binding Notes (`veo-feed`)
-
-`veo-feed` can bind directly to this Worker over Cloudflare's internal network with zero public-internet latency and automatic bypass of `SCREENSHOT_API_KEY` when targeting `ScreenshotService`:
-
-In `veo-feed`'s `wrangler.jsonc`:
+Other Workers in the same Cloudflare account can bind directly to `ScreenshotService` with zero public-internet hops (bypassing `SCREENSHOT_API_KEY` while preserving full SSRF and dimension validation):
 
 ```jsonc
+// Consumer wrangler.jsonc
 {
   "services": [
     {
@@ -69,15 +94,13 @@ In `veo-feed`'s `wrangler.jsonc`:
 }
 ```
 
-Then in `veo-feed`:
-
 ```ts
-// Drop-in fetch replacement for https://screenshot.val.run/?url=...
+// HTTP-style fetch over Service Binding:
 const res = await env.SCREENSHOT.fetch(
-  `https://screenshot/?url=${encodeURIComponent(targetUrl)}`
+  `https://screenshot/?url=${encodeURIComponent(targetUrl)}`,
 );
 
-// Or call RPC directly:
+// Or direct Worker RPC:
 const pngBytes = await env.SCREENSHOT.capture({
   targetUrl,
   width: 1280,
@@ -89,11 +112,37 @@ const pngBytes = await env.SCREENSHOT.capture({
 });
 ```
 
-## Development & Verification
+## Configuration
+
+### Worker Secrets (Optional)
+
+By default, captures are open in public demo mode. To require authentication on public HTTP capture requests, set `SCREENSHOT_API_KEY`:
+
+| Secret | Required | Purpose |
+| --- | --- | --- |
+| `SCREENSHOT_API_KEY` | Optional | Shared secret checked via constant-time SHA-256 comparison against `X-API-Key` or `Authorization: Bearer` |
 
 ```bash
-npm run typecheck
-npm test
-npm run build
-npx --no-install wrangler deploy
+npx wrangler secret put SCREENSHOT_API_KEY
+```
+
+## Local Development, Testing & Deployment
+
+```bash
+npm install
+
+# Local Wrangler dev server
+npm run dev
+
+# Verification
+npm run typecheck    # TypeScript check (tsc --noEmit)
+npm test             # Run Vitest unit & route tests
+npm run cf-typegen   # Regenerate worker-configuration.d.ts
+npm run build        # Dry-run Wrangler bundle into dist/
+```
+
+### Deployment
+
+```bash
+npm run deploy
 ```
