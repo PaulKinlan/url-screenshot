@@ -13,7 +13,7 @@
     "cf-typegen": "wrangler types"
   },
   "dependencies": {
-    "@cloudflare/puppeteer": "^1.4.0"
+    "@cloudflare/puppeteer": "^2.0.1"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261108.1",
