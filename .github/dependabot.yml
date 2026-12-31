@@ -7,9 +7,6 @@ updates:
     groups:
       dependencies:
         applies-to: version-updates
-        patterns:
-          - "*"
-      security-updates:
-        applies-to: security-updates
+        update-types: ["minor", "patch"]
         patterns:
           - "*"

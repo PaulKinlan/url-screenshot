@@ -14,6 +14,15 @@ import {
   validateTargetUrl,
 } from "../src/validation.ts";
 
+const redirectRequest = {
+  url: () => "http://127.0.0.1/",
+  isNavigationRequest: () => true,
+  abort: vi.fn(),
+  continue: vi.fn(),
+};
+let onRequest: ((request: typeof redirectRequest) => void) | undefined;
+const goto = vi.fn(async () => {});
+
 let launchCount = 0;
 let mockScreenshotBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
 let launchDelayMs = 0;
@@ -31,8 +40,10 @@ vi.mock("@cloudflare/puppeteer", () => {
             setViewport: async () => {},
             emulateMediaFeatures: async () => {},
             setRequestInterception: async () => {},
-            on: () => {},
-            goto: async () => {},
+            on(event: string, listener: typeof onRequest) {
+              if (event === "request") onRequest = listener;
+            },
+            goto,
             url: () => "https://example.com/",
             screenshot: async () => mockScreenshotBytes.slice(),
           }),
@@ -86,6 +97,9 @@ function createMockCtx() {
     },
     passThroughOnException() {},
     props: {},
+    abort: vi.fn(),
+    mapVirtualHost: vi.fn(),
+    tracing: {} as Tracing,
   };
   return {
     ctx,
@@ -95,9 +109,7 @@ function createMockCtx() {
   };
 }
 
-const mockEnv = {
-  BROWSER: {} as Fetcher,
-} as AppEnv;
+const mockEnv: AppEnv = { BROWSER: {} as BrowserRun };
 
 describe("Hardened SSRF validation", () => {
   it("blocks ip6-localhost, ip6-loopback, home.arpa, and internal domain suffixes", () => {
@@ -208,6 +220,7 @@ describe("Edge Cache SWR, ETag 304, In-Flight Coalescing & /llms.txt", () => {
   const originalCaches = (globalThis as { caches?: unknown }).caches;
 
   beforeEach(() => {
+    onRequest = undefined;
     launchCount = 0;
     launchDelayMs = 0;
     mockScreenshotBytes = new Uint8Array([137, 80, 78, 71, 10, 20, 30, 40]);
@@ -219,6 +232,21 @@ describe("Edge Cache SWR, ETag 304, In-Flight Coalescing & /llms.txt", () => {
     } else {
       (globalThis as { caches?: unknown }).caches = originalCaches;
     }
+  });
+
+  it("aborts private redirects and returns 403 even when navigation rejects", async () => {
+    goto.mockImplementationOnce(async () => {
+      onRequest?.(redirectRequest);
+      throw new Error("net::ERR_ACCESS_DENIED");
+    });
+    const response = await worker.fetch(
+      new Request("https://worker.test/?url=https://example.com/&nocache=1"),
+      mockEnv,
+      createMockCtx().ctx,
+    );
+    expect(redirectRequest.abort).toHaveBeenCalledWith("accessdenied");
+    expect(redirectRequest.continue).not.toHaveBeenCalled();
+    expect(response.status).toBe(403);
   });
 
   it("serves GET and HEAD /llms.txt publicly with full parameter and caching docs", async () => {
