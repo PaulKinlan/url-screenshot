@@ -14,6 +14,13 @@ import {
   validateTargetUrl,
 } from "../src/validation.ts";
 
+type MockRequest = {
+  url(): string;
+  isNavigationRequest(): boolean;
+  continue(): void;
+  abort(reason: string): void;
+};
+let interceptedRequest: MockRequest | undefined;
 let launchCount = 0;
 let mockScreenshotBytes = new Uint8Array([137, 80, 78, 71, 1, 2, 3, 4]);
 let launchDelayMs = 0;
@@ -26,13 +33,21 @@ vi.mock("@cloudflare/puppeteer", () => {
         if (launchDelayMs > 0) {
           await new Promise((resolve) => setTimeout(resolve, launchDelayMs));
         }
+        let interceptionEnabled = false;
+        let onRequest: ((request: MockRequest) => void) | undefined;
         return {
           newPage: async () => ({
             setViewport: async () => {},
             emulateMediaFeatures: async () => {},
-            setRequestInterception: async () => {},
-            on: () => {},
-            goto: async () => {},
+            setRequestInterception: async (enabled: boolean) => {
+              interceptionEnabled = enabled;
+            },
+            on(event: string, listener: (request: MockRequest) => void) {
+              if (event === "request") onRequest = listener;
+            },
+            async goto() {
+              if (interceptionEnabled && interceptedRequest) onRequest?.(interceptedRequest);
+            },
             url: () => "https://example.com/",
             screenshot: async () => mockScreenshotBytes.slice(),
           }),
@@ -85,6 +100,9 @@ function createMockCtx() {
       tasks.push(promise);
     },
     passThroughOnException() {},
+    mapVirtualHost: vi.fn(),
+    tracing: {} as ExecutionContext["tracing"],
+    abort: vi.fn(),
     props: {},
   };
   return {
@@ -95,9 +113,9 @@ function createMockCtx() {
   };
 }
 
-const mockEnv = {
-  BROWSER: {} as Fetcher,
-} as AppEnv;
+const mockEnv: AppEnv = {
+  BROWSER: {} as BrowserRun,
+};
 
 describe("Hardened SSRF validation", () => {
   it("blocks ip6-localhost, ip6-loopback, home.arpa, and internal domain suffixes", () => {
@@ -214,11 +232,40 @@ describe("Edge Cache SWR, ETag 304, In-Flight Coalescing & /llms.txt", () => {
   });
 
   afterEach(() => {
+    interceptedRequest = undefined;
     if (originalCaches === undefined) {
       delete (globalThis as { caches?: unknown }).caches;
     } else {
       (globalThis as { caches?: unknown }).caches = originalCaches;
     }
+  });
+
+  it.each([
+    ["https://example.com/image.png", false, true, 200],
+    ["http://127.0.0.1/image.png", false, false, 200],
+    ["http://127.0.0.1/", true, false, 403],
+    ["data:text/plain,hello", true, false, 403],
+    ["data:image/png;base64,AAAA", false, true, 200],
+  ] as const)("intercepts %s (navigation: %s)", async (url, navigation, allowed, status) => {
+    const abort = vi.fn();
+    const proceed = vi.fn();
+    interceptedRequest = {
+      url: () => url,
+      isNavigationRequest: () => navigation,
+      continue: proceed,
+      abort,
+    };
+
+    const response = await worker.fetch(
+      new Request("https://worker.example/?url=https://example.com/&nocache=1"),
+      mockEnv,
+      createMockCtx().ctx,
+    );
+
+    expect(response.status).toBe(status);
+    expect(proceed).toHaveBeenCalledTimes(allowed ? 1 : 0);
+    expect(abort).toHaveBeenCalledTimes(allowed ? 0 : 1);
+    if (!allowed) expect(abort).toHaveBeenCalledWith("accessdenied");
   });
 
   it("serves GET and HEAD /llms.txt publicly with full parameter and caching docs", async () => {
